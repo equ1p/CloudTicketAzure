@@ -53,11 +53,11 @@ az appservice plan create --name $APP_PLAN --resource-group $RESOURCE_GROUP --lo
 
 # 7. Create Web App (API)
 echo "[+] Creating Web App API ($WEB_APP)..."
-az webapp create --resource-group $RESOURCE_GROUP --plan $APP_PLAN --name $WEB_APP --runtime "DOTNETCORE|10.0"
+az webapp create --resource-group $RESOURCE_GROUP --plan $APP_PLAN --name $WEB_APP --runtime "DOTNETCORE|11.0"
 
 # 8. Create Azure Function (Attached to the SAME App Service Plan)
 echo "[+] Creating Azure Function ($FUNC_APP)..."
-az functionapp create --resource-group $RESOURCE_GROUP --plan $APP_PLAN --runtime dotnet-isolated --runtime-version 10 --functions-version 4 --name $FUNC_APP --storage-account $STORAGE_ACCT
+az functionapp create --resource-group $RESOURCE_GROUP --plan $APP_PLAN --runtime dotnet-isolated --runtime-version 11 --functions-version 4 --name $FUNC_APP --storage-account $STORAGE_ACCT
 
 echo ""
 echo "======================================================="

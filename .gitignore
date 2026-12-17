@@ -86,3 +86,41 @@ build/
 
 # Local Docker overrides
 docker-compose.override.yml
+
+# AI agents / coding assistants
+CLAUDE.md
+CLAUDE.local.md
+**/CLAUDE.md
+**/CLAUDE.local.md
+.claude/
+.mcp.json
+.codegraph/
+AGENTS.md
+**/AGENTS.md
+GEMINI.md
+**/GEMINI.md
+.gemini/
+.antigravity/
+.codex/
+.cursor/
+.cursorrules
+.cursorignore
+.cursorindexingignore
+.windsurf/
+.windsurfrules
+.github/copilot-instructions.md
+.github/instructions/
+.github/prompts/
+.aider*
+.continue/
+.clinerules
+.clinerules/
+.cline/
+.roo/
+.roomodes
+.kiro/
+.junie/
+.serena/
+.amazonq/
+.zed/
+.specstory/

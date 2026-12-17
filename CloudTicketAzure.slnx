@@ -1,4 +1,7 @@
 <Solution>
+  <Folder Name="/tests/">
+    <Project Path="tests/CloudTicketAzure.IntegrationTests/CloudTicketAzure.IntegrationTests.csproj" />
+  </Folder>
   <Project Path="CloudTicketAzure.Functions/CloudTicketAzure.Functions.csproj" />
   <Project Path="CloudTicketAzure/CloudTicketAzure.csproj" />
 </Solution>

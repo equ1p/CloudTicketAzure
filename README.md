@@ -188,12 +188,62 @@ Re-sending the same request with the same `Idempotency-Key` returns the cached `
 
 - [.NET 11 SDK](https://dotnet.microsoft.com/) and `dotnet-ef` CLI tool (`dotnet tool install --global dotnet-ef --version 11.0.1`, or `dotnet tool update --global dotnet-ef --version 11.0.1` if already installed)
 - [Node.js](https://nodejs.org/) (for building/running `cloudticket-frontend`)
-- SQL Server or Azure SQL Database
-- Azure Storage account or Azurite (for Azure Table Storage `IdempotencyKeys`)
-- Azure Service Bus namespace with an `email-queue` queue (no local Service Bus emulator is configured in this repository)
 - [Azure Functions Core Tools v4](https://learn.microsoft.com/azure/azure-functions/functions-run-local) (to run the worker locally)
+- **Either** [Docker Desktop](https://www.docker.com/products/docker-desktop/) (recommended for local development with emulators — Option A) **or** Azure resources:
+  - SQL Server or Azure SQL Database
+  - Azure Storage account (for Azure Table Storage `IdempotencyKeys`)
+  - Azure Service Bus namespace with an `email-queue` queue
 
-### 1. Configure connection strings
+### Option A: local emulators with Docker
+
+Starts SQL Server 2022, Azurite (Blob, Queue, and Table Storage), and the Azure Service Bus emulator (`email-queue`) via Docker Compose.
+
+> [!NOTE]
+> SQL Server 2022 and the Azure Service Bus emulator only publish `linux/amd64` images. On Apple Silicon Macs, enable **Use Rosetta for x86_64/amd64 emulation on Apple Silicon** in Docker Desktop settings and ensure Docker has enough memory (SQL Server is capped at 2 GB; ~8 GB allocated to Docker Desktop works well).
+
+1. Create `.env` from `.env.example`, set a strong `MSSQL_SA_PASSWORD`, and start the containers:
+
+```bash
+cp .env.example .env
+docker compose up -d
+```
+
+2. Export the local connection strings, apply EF Core migrations (which seed 2 users and 10 tickets), and start the API:
+
+```bash
+export ConnectionStrings__DefaultConnection="Server=localhost,1433;Database=CloudTicket;User Id=sa;Password=<your MSSQL_SA_PASSWORD>;TrustServerCertificate=True"
+export ConnectionStrings__AzureTableStorage="UseDevelopmentStorage=true"
+export ConnectionStrings__AzureServiceBus="Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"
+
+dotnet ef database update --project CloudTicketAzure
+dotnet run --project CloudTicketAzure --launch-profile http
+```
+
+3. Start the frontend dev server in a second terminal (`http://localhost:5173`, proxies `/api` to `http://localhost:5121`):
+
+```bash
+cd cloudticket-frontend && npm ci && npm run dev
+```
+
+4. Start the Azure Function worker in a third terminal:
+
+```bash
+export AzureServiceBusConnection="Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"
+export AzureWebJobsStorage="UseDevelopmentStorage=true"
+
+cd CloudTicketAzure.Functions && func start
+```
+
+5. Stop the containers when finished:
+
+```bash
+docker compose down      # stop containers, keep SQL Server and Azurite volumes
+docker compose down -v   # stop containers and remove volumes
+```
+
+### Option B: Azure resources
+
+#### 1. Configure connection strings
 
 [CloudTicketAzure.csproj](./CloudTicketAzure/CloudTicketAzure.csproj) does not define a `UserSecretsId`, so initialize user secrets before setting connection strings:
 
@@ -206,7 +256,7 @@ dotnet user-secrets set "ConnectionStrings:AzureServiceBus" "<your-service-bus-c
 
 Update [CloudTicketAzure.Functions/local.settings.json](./CloudTicketAzure.Functions/local.settings.json) with your Service Bus connection string under `Values.AzureServiceBusConnection` (and `Values.AzureWebJobsStorage` if using Azurite or a Storage account), or set `AzureServiceBusConnection` as an environment variable instead. Because `local.settings.json` is tracked in git with placeholders, never commit real connection strings—if you edit it locally, run `git update-index --skip-worktree CloudTicketAzure.Functions/local.settings.json` first.
 
-### 2. Apply migrations & seed data
+#### 2. Apply migrations & seed data
 
 Apply the EF Core migrations, which create the schema and seed 2 users (`John Doe`, `Jane Smith`) and 10 event tickets:
 
@@ -214,7 +264,7 @@ Apply the EF Core migrations, which create the schema and seed 2 users (`John Do
 dotnet ef database update --project CloudTicketAzure
 ```
 
-### 3. Run locally
+#### 3. Run locally
 
 Start each component in its own terminal:
 

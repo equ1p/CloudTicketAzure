@@ -1,12 +1,16 @@
 using System.Text.Json;
 using CloudTicketAzure.Core.Entities;
 using CloudTicketAzure.Infrastructure.Data;
+using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 
 namespace CloudTicketAzure.Features.Tickets;
 
 public class TicketService
 {
+    private const string TicketAlreadyPurchasedError =
+        "This ticket was just purchased by another user. Please try a different one.";
+
     private readonly ApplicationDbContext _context;
     private readonly ILogger<TicketService> _logger;
 
@@ -70,7 +74,15 @@ public class TicketService
                 "Concurrency conflict: ticket {TicketId} was already purchased by another user.",
                 ticket.Id);
 
-            return (null, "This ticket was just purchased by another user. Please try a different one.", 409);
+            return (null, TicketAlreadyPurchasedError, 409);
+        }
+        catch (DbUpdateException ex) when (IsDuplicateOrderForTicket(ex))
+        {
+            _logger.LogWarning(
+                "Duplicate order conflict: ticket {TicketId} was already purchased by another user.",
+                ticket.Id);
+
+            return (null, TicketAlreadyPurchasedError, 409);
         }
 
         var response = new BuyTicketResponse
@@ -85,4 +97,8 @@ public class TicketService
 
         return (response, null, 200);
     }
+
+    private static bool IsDuplicateOrderForTicket(DbUpdateException ex) =>
+        ex.InnerException is SqlException { Number: 2601 or 2627 } sqlEx
+        && sqlEx.Message.Contains("IX_Orders_TicketId", StringComparison.Ordinal);
 }

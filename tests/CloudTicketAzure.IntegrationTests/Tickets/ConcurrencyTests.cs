@@ -15,10 +15,8 @@ public sealed class ConcurrencyTests
         _fixture = fixture;
     }
 
-    // Defect D7: losing concurrent buyers hit the unique index IX_Orders_TicketId (DbUpdateException → 500)
-    // before the RowVersion check, and TicketService only catches DbUpdateConcurrencyException.
+    // Regression for issue #1 (D7): losing concurrent buyers hitting IX_Orders_TicketId must receive 409, not 500.
     [Fact]
-    [Trait("Category", "KnownDefect")]
     public async Task BuyTicket_ten_parallel_requests_with_distinct_keys_allow_exactly_one_purchase()
     {
         const int requestCount = 10;

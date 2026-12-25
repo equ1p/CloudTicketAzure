@@ -10,11 +10,9 @@
   },
   "extensions": {
     "serviceBus": {
-      "prefetchCount": 1,
-      "messageHandlerOptions": {
-        "maxConcurrentCalls": 5,
-        "autoComplete": true
-      }
+      "prefetchCount": 0,
+      "maxConcurrentCalls": 16,
+      "autoCompleteMessages": true
     }
   }
 }

@@ -5,11 +5,28 @@ using CloudTicketAzure.Features.Tickets;
 using CloudTicketAzure.Infrastructure.Data;
 using CloudTicketAzure.Infrastructure.Services;
 using CloudTicketAzure.Middleware;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
 
-builder.Services.AddControllers();
+builder.Services.AddControllers()
+    .ConfigureApiBehaviorOptions(options =>
+    {
+        options.InvalidModelStateResponseFactory = context =>
+        {
+            var firstError = context.ModelState
+                .Values
+                .SelectMany(v => v.Errors)
+                .Select(e => e.ErrorMessage)
+                .FirstOrDefault(m => !string.IsNullOrWhiteSpace(m));
+
+            return new BadRequestObjectResult(new
+            {
+                error = string.IsNullOrWhiteSpace(firstError) ? "Invalid request." : firstError
+            });
+        };
+    });
 builder.Services.AddOpenApi();
 
 // Database
@@ -66,7 +83,8 @@ app.UseCors("AllowFrontend");
 app.UseAuthorization();
 app.UseMiddleware<IdempotencyMiddleware>();
 app.MapControllers();
-app.MapFallbackToFile("index.html");
+app.MapFallback("/api/{**rest}", () => Results.NotFound(new { error = "Not found." }));
+app.MapFallbackToFile("{*path:regex(^(?!api($|/)).*$)}", "index.html");
 
 app.Run();
 

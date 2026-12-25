@@ -16,10 +16,13 @@ public class OrdersController : ControllerBase
     }
 
     [HttpGet]
-    public async Task<IActionResult> GetByUser([FromQuery] Guid userId)
+    public async Task<IActionResult> GetByUser([FromQuery] Guid? userId)
     {
+        if (userId is null || userId == Guid.Empty)
+            return BadRequest(new { error = "The userId query parameter is required." });
+
         var orders = await _context.Orders
-            .Where(o => o.UserId == userId)
+            .Where(o => o.UserId == userId.Value)
             .Include(o => o.Ticket)
             .OrderByDescending(o => o.PurchaseDate)
             .Select(o => new

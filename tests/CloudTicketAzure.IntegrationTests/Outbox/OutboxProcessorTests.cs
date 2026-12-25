@@ -1,8 +1,10 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using CloudTicketAzure.Core.Entities;
 using CloudTicketAzure.Features.Tickets;
 using CloudTicketAzure.Infrastructure.Data;
+using CloudTicketAzure.Infrastructure.Services;
 using CloudTicketAzure.IntegrationTests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -73,6 +75,7 @@ public sealed class OutboxProcessorTests
         var dbMessage = await verifyDb.OutboxMessages
             .AsNoTracking()
             .SingleAsync(m => m.Content.Contains(orderIdText), ct);
+        Assert.Equal(dbMessage.Id, published.MessageId);
         Assert.NotNull(dbMessage.ProcessedOn);
         Assert.Null(dbMessage.Error);
     }
@@ -147,5 +150,146 @@ public sealed class OutboxProcessorTests
             .SingleAsync(m => m.Content.Contains(orderIdText), ct);
         Assert.NotNull(dbMessage.ProcessedOn);
         Assert.Null(dbMessage.Error);
+    }
+
+    [Fact]
+    public async Task OutboxProcessor_drains_200_message_backlog_within_15_seconds()
+    {
+        const int messageCount = 200;
+        var ct = TestContext.Current.CancellationToken;
+        var runId = Guid.NewGuid().ToString("N");
+        var runPrefix = $"drain-{runId}-";
+        var baseOccurredOn = DateTime.UtcNow;
+
+        var expectedMessages = new List<(Guid Id, string Marker)>(messageCount);
+        var outboxRows = new List<OutboxMessage>(messageCount);
+        for (var i = 0; i < messageCount; i++)
+        {
+            var id = Guid.NewGuid();
+            var marker = $"{runPrefix}{i:D3}";
+            expectedMessages.Add((id, marker));
+            outboxRows.Add(new OutboxMessage
+            {
+                Id = id,
+                Type = "TicketPurchasedEvent",
+                Content = JsonSerializer.Serialize(new { Marker = marker }),
+                OccurredOn = baseOccurredOn.AddTicks(i)
+            });
+        }
+
+        var messageIds = expectedMessages.Select(x => x.Id).ToArray();
+
+        try
+        {
+            using (var insertScope = _fixture.Factory.Services.CreateScope())
+            {
+                var dbContext = insertScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                dbContext.OutboxMessages.AddRange(outboxRows);
+                await dbContext.SaveChangesAsync(ct);
+            }
+
+            var allProcessed = await TestHelpers.WaitUntilAsync(async () =>
+            {
+                using var scope = _fixture.Factory.Services.CreateScope();
+                var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                var processedCount = await dbContext.OutboxMessages
+                    .AsNoTracking()
+                    .CountAsync(m => messageIds.Contains(m.Id) && m.ProcessedOn != null, ct);
+
+                return processedCount == messageCount;
+            }, TimeSpan.FromSeconds(15), TimeSpan.FromMilliseconds(200), ct);
+
+            Assert.True(allProcessed, $"Expected all {messageCount} outbox messages to drain within 15 seconds.");
+
+            var publishedForRun = _fixture.Publisher.GetMessagesContaining(runPrefix);
+            Assert.Equal(messageCount, publishedForRun.Count);
+
+            foreach (var (id, marker) in expectedMessages)
+            {
+                var published = Assert.Single(
+                    publishedForRun,
+                    m => m.MessageBody.Contains(marker, StringComparison.Ordinal));
+                Assert.Equal(id, published.MessageId);
+            }
+        }
+        finally
+        {
+            using var cleanupScope = _fixture.Factory.Services.CreateScope();
+            var cleanupDb = cleanupScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            await cleanupDb.OutboxMessages
+                .Where(m => messageIds.Contains(m.Id))
+                .ExecuteDeleteAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task OutboxProcessor_stops_retrying_after_MaxAttempts()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var messageId = Guid.NewGuid();
+        var marker = $"max-attempts-{messageId:N}";
+        var attemptCalls = 0;
+
+        using var failureRule = _fixture.Publisher.AddFailureRule(
+            (body, _) => body.Contains(marker, StringComparison.Ordinal),
+            () =>
+            {
+                Interlocked.Increment(ref attemptCalls);
+                return new InvalidOperationException("Simulated permanent Service Bus failure");
+            },
+            maxFailures: int.MaxValue);
+
+        try
+        {
+            using (var insertScope = _fixture.Factory.Services.CreateScope())
+            {
+                var dbContext = insertScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                dbContext.OutboxMessages.Add(new OutboxMessage
+                {
+                    Id = messageId,
+                    Type = "TicketPurchasedEvent",
+                    Content = JsonSerializer.Serialize(new { Marker = marker }),
+                    OccurredOn = DateTime.UtcNow,
+                    AttemptCount = OutboxProcessor.MaxAttempts - 1,
+                    NextAttemptAt = null
+                });
+                await dbContext.SaveChangesAsync(ct);
+            }
+
+            var reachedMaxAttempts = await TestHelpers.WaitUntilAsync(async () =>
+            {
+                using var scope = _fixture.Factory.Services.CreateScope();
+                var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                var message = await dbContext.OutboxMessages
+                    .AsNoTracking()
+                    .SingleOrDefaultAsync(m => m.Id == messageId, ct);
+
+                return message is not null && message.AttemptCount >= OutboxProcessor.MaxAttempts;
+            }, TimeSpan.FromSeconds(15), TimeSpan.FromMilliseconds(200), ct);
+
+            Assert.True(reachedMaxAttempts, $"Expected outbox message {messageId} to reach MaxAttempts within timeout.");
+
+            await Task.Delay(TimeSpan.FromSeconds(7), ct);
+
+            Assert.Equal(1, Volatile.Read(ref attemptCalls));
+            Assert.Equal(0, _fixture.Publisher.CountMessagesContaining(marker));
+
+            using var verifyScope = _fixture.Factory.Services.CreateScope();
+            var verifyDb = verifyScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            var dbMessage = await verifyDb.OutboxMessages
+                .AsNoTracking()
+                .SingleAsync(m => m.Id == messageId, ct);
+
+            Assert.Equal(OutboxProcessor.MaxAttempts, dbMessage.AttemptCount);
+            Assert.Null(dbMessage.ProcessedOn);
+        }
+        finally
+        {
+            using var cleanupScope = _fixture.Factory.Services.CreateScope();
+            var cleanupDb = cleanupScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            await cleanupDb.OutboxMessages
+                .Where(m => m.Id == messageId)
+                .ExecuteDeleteAsync(CancellationToken.None);
+        }
     }
 }

@@ -1,19 +1,18 @@
 using System.Text.Json;
 using CloudTicketAzure.Core.Entities;
 using CloudTicketAzure.Infrastructure.Data;
+using CloudTicketAzure.Infrastructure.Data.Configurations;
 using CloudTicketAzure.IntegrationTests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
-namespace CloudTicketAzure.IntegrationTests.KnownDefects;
+namespace CloudTicketAzure.IntegrationTests.Outbox;
 
-// Known defect D4: An outbox exception message longer than 2000 chars causes SaveChangesAsync to fail, rolling back ProcessedOn and republishing healthy messages in the same batch.
-[Trait("Category", "KnownDefect")]
-public sealed class DefectD4OutboxLongErrorTests
+public sealed class OutboxLongErrorTests
 {
     private readonly IntegrationTestFixture _fixture;
 
-    public DefectD4OutboxLongErrorTests(IntegrationTestFixture fixture)
+    public OutboxLongErrorTests(IntegrationTestFixture fixture)
     {
         _fixture = fixture;
     }
@@ -76,12 +75,22 @@ public sealed class DefectD4OutboxLongErrorTests
             var goodMessage = await verifyDb.OutboxMessages
                 .AsNoTracking()
                 .SingleAsync(m => m.Id == goodMessageId, ct);
+            var badMessage = await verifyDb.OutboxMessages
+                .AsNoTracking()
+                .SingleAsync(m => m.Id == badMessageId, ct);
             var publishCount = _fixture.Publisher.CountMessagesContaining(goodMarker);
 
             Assert.True(
                 goodMessage.ProcessedOn is not null && publishCount == 1,
-                $"Defect D4: Expected healthy outbox message to have ProcessedOn set and be published exactly once, " +
+                $"Expected healthy outbox message to have ProcessedOn set and be published exactly once, " +
                 $"but ProcessedOn={goodMessage.ProcessedOn?.ToString("O") ?? "null"} and publishCount={publishCount}.");
+
+            Assert.Null(badMessage.ProcessedOn);
+            Assert.NotNull(badMessage.Error);
+            Assert.Equal(OutboxMessageConfiguration.ErrorMaxLength, badMessage.Error.Length);
+            Assert.True(
+                badMessage.AttemptCount >= 1,
+                $"Expected failing outbox message to have AttemptCount >= 1, but was {badMessage.AttemptCount}.");
         }
         finally
         {

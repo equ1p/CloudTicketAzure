@@ -1,11 +1,18 @@
 using CloudTicketAzure.Core.Interfaces;
 using CloudTicketAzure.Infrastructure.Data;
+using CloudTicketAzure.Infrastructure.Data.Configurations;
 using Microsoft.EntityFrameworkCore;
 
 namespace CloudTicketAzure.Infrastructure.Services;
 
 public class OutboxProcessor : BackgroundService
 {
+    public const int BatchSize = 50;
+    public const int MaxAttempts = 10;
+
+    private static readonly TimeSpan BaseRetryDelay = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromMinutes(5);
+
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<OutboxProcessor> _logger;
     private readonly TimeSpan _pollingInterval = TimeSpan.FromSeconds(5);
@@ -22,44 +29,59 @@ public class OutboxProcessor : BackgroundService
 
         while (!stoppingToken.IsCancellationRequested)
         {
+            var batchCount = 0;
+
             try
             {
-                await ProcessOutboxMessagesAsync(stoppingToken);
+                batchCount = await ProcessOutboxMessagesAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error processing outbox messages.");
             }
 
-            await Task.Delay(_pollingInterval, stoppingToken);
+            if (batchCount < BatchSize)
+            {
+                await Task.Delay(_pollingInterval, stoppingToken);
+            }
         }
     }
 
-    private async Task ProcessOutboxMessagesAsync(CancellationToken cancellationToken)
+    private async Task<int> ProcessOutboxMessagesAsync(CancellationToken cancellationToken)
     {
         using var scope = _serviceProvider.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         var publisher = scope.ServiceProvider.GetRequiredService<IServiceBusPublisher>();
 
+        var now = DateTime.UtcNow;
         var messages = await dbContext.OutboxMessages
-            .Where(m => m.ProcessedOn == null)
+            .Where(m => m.ProcessedOn == null
+                && m.AttemptCount < MaxAttempts
+                && (m.NextAttemptAt == null || m.NextAttemptAt <= now))
             .OrderBy(m => m.OccurredOn)
-            .Take(20)
+            .Take(BatchSize)
             .ToListAsync(cancellationToken);
 
         if (messages.Count == 0)
-            return;
+            return 0;
 
         _logger.LogInformation("Processing {Count} outbox messages.", messages.Count);
 
         foreach (var message in messages)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             try
             {
-                await publisher.PublishAsync(message.Content, message.Type);
+                await publisher.PublishAsync(message.Id, message.Content, message.Type);
 
                 message.ProcessedOn = DateTime.UtcNow;
                 message.Error = null;
+                message.NextAttemptAt = null;
 
                 _logger.LogInformation(
                     "Outbox message {MessageId} of type {Type} sent to Service Bus.",
@@ -67,13 +89,52 @@ public class OutboxProcessor : BackgroundService
             }
             catch (Exception ex)
             {
-                message.Error = ex.Message;
+                message.AttemptCount++;
+                message.Error = TruncateError(ex.Message);
 
+                if (message.AttemptCount >= MaxAttempts)
+                {
+                    message.NextAttemptAt = null;
+                    _logger.LogError(ex,
+                        "Outbox message {MessageId} reached max attempts ({AttemptCount}) and will not be retried.",
+                        message.Id, message.AttemptCount);
+                }
+                else
+                {
+                    message.NextAttemptAt = DateTime.UtcNow + CalculateRetryDelay(message.AttemptCount);
+                    _logger.LogWarning(ex,
+                        "Failed to send outbox message {MessageId} on attempt {AttemptCount}/{MaxAttempts}. Next attempt at {NextAttemptAt}.",
+                        message.Id, message.AttemptCount, MaxAttempts, message.NextAttemptAt);
+                }
+            }
+
+            try
+            {
+                await dbContext.SaveChangesAsync(cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
                 _logger.LogError(ex,
-                    "Failed to send outbox message {MessageId}.", message.Id);
+                    "Failed to save state for outbox message {MessageId}.",
+                    message.Id);
+                dbContext.Entry(message).State = EntityState.Detached;
             }
         }
 
-        await dbContext.SaveChangesAsync(cancellationToken);
+        return messages.Count;
+    }
+
+    private static string TruncateError(string error)
+    {
+        return error.Length <= OutboxMessageConfiguration.ErrorMaxLength
+            ? error
+            : error[..OutboxMessageConfiguration.ErrorMaxLength];
+    }
+
+    private static TimeSpan CalculateRetryDelay(int attemptCount)
+    {
+        var exponent = Math.Max(0, attemptCount - 1);
+        var delaySeconds = BaseRetryDelay.TotalSeconds * Math.Pow(2, exponent);
+        return TimeSpan.FromSeconds(Math.Min(delaySeconds, MaxRetryDelay.TotalSeconds));
     }
 }

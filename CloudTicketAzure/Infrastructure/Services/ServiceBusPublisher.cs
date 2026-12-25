@@ -12,13 +12,13 @@ namespace CloudTicketAzure.Infrastructure.Services
             _sender = serviceBusClient.CreateSender("email-queue");
         }
 
-        public async Task PublishAsync(string messageBody, string messageType)
+        public async Task PublishAsync(Guid messageId, string messageBody, string messageType)
         {
             var message = new ServiceBusMessage(messageBody)
             {
                 ContentType = "application/json",
                 Subject = messageType,
-                MessageId = Guid.NewGuid().ToString()
+                MessageId = messageId.ToString()
             };
 
             await _sender.SendMessageAsync(message);

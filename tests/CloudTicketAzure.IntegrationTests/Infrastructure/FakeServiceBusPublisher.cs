@@ -3,7 +3,7 @@ using CloudTicketAzure.Core.Interfaces;
 
 namespace CloudTicketAzure.IntegrationTests.Infrastructure;
 
-public sealed record PublishedMessage(string MessageBody, string MessageType, DateTime PublishedAtUtc);
+public sealed record PublishedMessage(Guid MessageId, string MessageBody, string MessageType, DateTime PublishedAtUtc);
 
 public sealed class FakeServiceBusPublisher : IServiceBusPublisher
 {
@@ -11,7 +11,7 @@ public sealed class FakeServiceBusPublisher : IServiceBusPublisher
     private readonly List<FailureRule> _failureRules = new();
     private readonly Lock _rulesLock = new();
 
-    public Task PublishAsync(string messageBody, string messageType)
+    public Task PublishAsync(Guid messageId, string messageBody, string messageType)
     {
         Exception? exceptionToThrow = null;
 
@@ -36,7 +36,7 @@ public sealed class FakeServiceBusPublisher : IServiceBusPublisher
         if (exceptionToThrow is not null)
             return Task.FromException(exceptionToThrow);
 
-        _messages.Enqueue(new PublishedMessage(messageBody, messageType, DateTime.UtcNow));
+        _messages.Enqueue(new PublishedMessage(messageId, messageBody, messageType, DateTime.UtcNow));
         return Task.CompletedTask;
     }
 

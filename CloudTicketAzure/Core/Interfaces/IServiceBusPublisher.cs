@@ -2,6 +2,6 @@
 {
     public interface IServiceBusPublisher
     {
-        Task PublishAsync(string messageBody, string messageType);
+        Task PublishAsync(Guid messageId, string messageBody, string messageType);
     }
 }

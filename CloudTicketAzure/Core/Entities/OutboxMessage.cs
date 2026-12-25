@@ -8,4 +8,6 @@ public class OutboxMessage
     public DateTime OccurredOn { get; set; }
     public DateTime? ProcessedOn { get; set; }
     public string? Error { get; set; }
+    public int AttemptCount { get; set; }
+    public DateTime? NextAttemptAt { get; set; }
 }

@@ -6,6 +6,8 @@ namespace CloudTicketAzure.Infrastructure.Data.Configurations;
 
 public class OutboxMessageConfiguration : IEntityTypeConfiguration<OutboxMessage>
 {
+    public const int ErrorMaxLength = 2000;
+
     public void Configure(EntityTypeBuilder<OutboxMessage> builder)
     {
         builder.ToTable("OutboxMessages");
@@ -23,7 +25,14 @@ public class OutboxMessageConfiguration : IEntityTypeConfiguration<OutboxMessage
             .IsRequired();
 
         builder.Property(m => m.Error)
-            .HasMaxLength(2000);
+            .HasMaxLength(ErrorMaxLength);
+
+        builder.Property(m => m.AttemptCount)
+            .IsRequired()
+            .HasDefaultValue(0);
+
+        builder.Property(m => m.NextAttemptAt)
+            .IsRequired(false);
 
         builder.HasIndex(m => m.ProcessedOn)
             .HasFilter("[ProcessedOn] IS NULL")

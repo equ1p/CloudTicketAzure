@@ -292,4 +292,90 @@ public sealed class OutboxProcessorTests
                 .ExecuteDeleteAsync(CancellationToken.None);
         }
     }
+
+    [Fact]
+    public async Task OutboxProcessor_retries_expired_claim_lease_and_skips_active_claim_lease()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var expiredLeaseId = Guid.NewGuid();
+        var activeLeaseId = Guid.NewGuid();
+        var expiredMarker = $"lease-expired-{expiredLeaseId:N}";
+        var activeMarker = $"lease-active-{activeLeaseId:N}";
+        var now = DateTime.UtcNow;
+
+        try
+        {
+            using (var insertScope = _fixture.Factory.Services.CreateScope())
+            {
+                var dbContext = insertScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                dbContext.OutboxMessages.AddRange(
+                    new OutboxMessage
+                    {
+                        Id = expiredLeaseId,
+                        Type = "TicketPurchasedEvent",
+                        Content = JsonSerializer.Serialize(new { Marker = expiredMarker }),
+                        OccurredOn = now.AddMinutes(-2),
+                        AttemptCount = 0,
+                        NextAttemptAt = now.AddSeconds(-1)
+                    },
+                    new OutboxMessage
+                    {
+                        Id = activeLeaseId,
+                        Type = "TicketPurchasedEvent",
+                        Content = JsonSerializer.Serialize(new { Marker = activeMarker }),
+                        OccurredOn = now,
+                        AttemptCount = 0,
+                        NextAttemptAt = now.AddMinutes(2)
+                    });
+                await dbContext.SaveChangesAsync(ct);
+            }
+
+            var expiredProcessed = await TestHelpers.WaitUntilAsync(async () =>
+            {
+                if (_fixture.Publisher.CountMessagesContaining(expiredMarker) == 0)
+                    return false;
+
+                using var scope = _fixture.Factory.Services.CreateScope();
+                var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                var message = await dbContext.OutboxMessages
+                    .AsNoTracking()
+                    .SingleOrDefaultAsync(m => m.Id == expiredLeaseId, ct);
+
+                return message?.ProcessedOn is not null;
+            }, TimeSpan.FromSeconds(15), TimeSpan.FromMilliseconds(200), ct);
+
+            Assert.True(expiredProcessed, $"Expected expired-lease outbox message {expiredLeaseId} to be processed within timeout.");
+
+            await Task.Delay(TimeSpan.FromSeconds(7), ct);
+
+            var publishedExpired = Assert.Single(_fixture.Publisher.GetMessagesContaining(expiredMarker));
+            Assert.Equal(expiredLeaseId, publishedExpired.MessageId);
+            Assert.Equal(0, _fixture.Publisher.CountMessagesContaining(activeMarker));
+
+            using var verifyScope = _fixture.Factory.Services.CreateScope();
+            var verifyDb = verifyScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+
+            var expiredDb = await verifyDb.OutboxMessages
+                .AsNoTracking()
+                .SingleAsync(m => m.Id == expiredLeaseId, ct);
+            Assert.NotNull(expiredDb.ProcessedOn);
+            Assert.Null(expiredDb.NextAttemptAt);
+            Assert.Null(expiredDb.Error);
+
+            var activeDb = await verifyDb.OutboxMessages
+                .AsNoTracking()
+                .SingleAsync(m => m.Id == activeLeaseId, ct);
+            Assert.Null(activeDb.ProcessedOn);
+            Assert.Equal(0, activeDb.AttemptCount);
+            Assert.NotNull(activeDb.NextAttemptAt);
+        }
+        finally
+        {
+            using var cleanupScope = _fixture.Factory.Services.CreateScope();
+            var cleanupDb = cleanupScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            await cleanupDb.OutboxMessages
+                .Where(m => m.Id == expiredLeaseId || m.Id == activeLeaseId)
+                .ExecuteDeleteAsync(CancellationToken.None);
+        }
+    }
 }

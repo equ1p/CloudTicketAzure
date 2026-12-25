@@ -10,6 +10,7 @@ public class OutboxProcessor : BackgroundService
     public const int BatchSize = 50;
     public const int MaxAttempts = 10;
 
+    private static readonly TimeSpan ClaimLeaseDuration = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan BaseRetryDelay = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromMinutes(5);
 
@@ -58,12 +59,25 @@ public class OutboxProcessor : BackgroundService
         var publisher = scope.ServiceProvider.GetRequiredService<IServiceBusPublisher>();
 
         var now = DateTime.UtcNow;
+        var leaseUntil = now + ClaimLeaseDuration;
+
+        // Atomically claim a batch of due messages by setting a temporary lease on NextAttemptAt.
+        // ROWLOCK, UPDLOCK, READPAST ensures concurrent instances claim disjoint batches.
+        // If this processor crashes before saving a message's outcome, the row becomes claimable
+        // again automatically once ClaimLeaseDuration expires.
         var messages = await dbContext.OutboxMessages
-            .Where(m => m.ProcessedOn == null
-                && m.AttemptCount < MaxAttempts
-                && (m.NextAttemptAt == null || m.NextAttemptAt <= now))
-            .OrderBy(m => m.OccurredOn)
-            .Take(BatchSize)
+            .FromSql($"""
+                WITH cte AS (
+                    SELECT TOP ({BatchSize}) *
+                    FROM [OutboxMessages] WITH (ROWLOCK, UPDLOCK, READPAST)
+                    WHERE [ProcessedOn] IS NULL
+                      AND [AttemptCount] < {MaxAttempts}
+                      AND ([NextAttemptAt] IS NULL OR [NextAttemptAt] <= {now})
+                    ORDER BY [OccurredOn]
+                )
+                UPDATE cte SET [NextAttemptAt] = {leaseUntil}
+                OUTPUT inserted.*;
+                """)
             .ToListAsync(cancellationToken);
 
         if (messages.Count == 0)
@@ -71,7 +85,7 @@ public class OutboxProcessor : BackgroundService
 
         _logger.LogInformation("Processing {Count} outbox messages.", messages.Count);
 
-        foreach (var message in messages)
+        foreach (var message in messages.OrderBy(m => m.OccurredOn))
         {
             cancellationToken.ThrowIfCancellationRequested();
 

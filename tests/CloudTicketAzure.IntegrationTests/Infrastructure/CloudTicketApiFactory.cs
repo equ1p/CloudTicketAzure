@@ -37,6 +37,8 @@ public sealed class CloudTicketApiFactory : WebApplicationFactory<Program>
         builder.UseSetting("ConnectionStrings:DefaultConnection", _sqlConnectionString);
         builder.UseSetting("ConnectionStrings:AzureTableStorage", _tableStorageConnectionString);
         builder.UseSetting("ConnectionStrings:AzureServiceBus", DummyServiceBusConnectionString);
+        builder.UseSetting("RateLimiting:BuyPermitLimit", "100000");
+        builder.UseSetting("RateLimiting:ApiPermitLimit", "100000");
 
         builder.ConfigureTestServices(services =>
         {

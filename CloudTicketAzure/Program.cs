@@ -4,14 +4,37 @@ using CloudTicketAzure.Core.Interfaces;
 using CloudTicketAzure.Features.Tickets;
 using CloudTicketAzure.Infrastructure.Data;
 using CloudTicketAzure.Infrastructure.Health;
+using CloudTicketAzure.Infrastructure.Security;
 using CloudTicketAzure.Infrastructure.Services;
 using CloudTicketAzure.Middleware;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 
 var builder = WebApplication.CreateBuilder(args);
+
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.AddServerHeader = false;
+});
+
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.ForwardLimit = 1;
+    options.KnownIPNetworks.Clear();
+    options.KnownProxies.Clear();
+});
+
+builder.Services.AddHsts(options =>
+{
+    options.MaxAge = TimeSpan.FromDays(365);
+    options.IncludeSubDomains = true;
+});
+
+builder.Services.AddCloudTicketRateLimiting(builder.Configuration);
 
 builder.Services.AddControllers()
     .ConfigureApiBehaviorOptions(options =>
@@ -91,16 +114,25 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
+app.UseForwardedHeaders();
+
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
 }
+else
+{
+    app.UseHsts();
+}
 
 app.UseHttpsRedirection();
+app.UseMiddleware<SecurityHeadersMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.UseCors("AllowFrontend");
 app.UseAuthorization();
+app.UseMiddleware<RequestBodyLimitMiddleware>();
+app.UseRateLimiter();
 app.UseMiddleware<IdempotencyMiddleware>();
 app.MapControllers();
 app.MapHealthChecks("/health", new HealthCheckOptions

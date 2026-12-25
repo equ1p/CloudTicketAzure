@@ -1,17 +1,18 @@
 using System.Net;
 using System.Text.Json;
 using CloudTicketAzure.Features.Tickets;
+using CloudTicketAzure.Infrastructure.Data;
 using CloudTicketAzure.IntegrationTests.Infrastructure;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
-namespace CloudTicketAzure.IntegrationTests.KnownDefects;
+namespace CloudTicketAzure.IntegrationTests.Tickets;
 
-// Known defect D2: Concurrent requests with the same Idempotency-Key race before the cached response is stored, causing 409/500 failures instead of identical 200 responses.
-[Trait("Category", "KnownDefect")]
-public sealed class DefectD2ConcurrentSameKeyTests
+public sealed class IdempotencyConcurrencyTests
 {
     private readonly IntegrationTestFixture _fixture;
 
-    public DefectD2ConcurrentSameKeyTests(IntegrationTestFixture fixture)
+    public IdempotencyConcurrencyTests(IntegrationTestFixture fixture)
     {
         _fixture = fixture;
     }
@@ -69,7 +70,7 @@ public sealed class DefectD2ConcurrentSameKeyTests
 
         Assert.True(
             results.All(r => r.StatusCode == HttpStatusCode.OK),
-            $"Defect D2: Expected all {requestCount} concurrent requests with the same Idempotency-Key to return 200, but got [{summary}]. Details: {nonOkDetails}");
+            $"Expected all {requestCount} concurrent requests with the same Idempotency-Key to return 200, but got [{summary}]. Details: {nonOkDetails}");
 
         var jsonOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
         var orderIds = results
@@ -78,5 +79,12 @@ public sealed class DefectD2ConcurrentSameKeyTests
 
         Assert.All(orderIds, id => Assert.True(id.HasValue && id.Value != Guid.Empty));
         Assert.Single(orderIds.Distinct());
+
+        using var scope = _fixture.Factory.Services.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var orderCount = await dbContext.Orders
+            .AsNoTracking()
+            .CountAsync(o => o.TicketId == ticket.Id, ct);
+        Assert.Equal(1, orderCount);
     }
 }

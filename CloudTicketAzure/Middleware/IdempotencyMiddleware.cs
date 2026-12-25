@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using CloudTicketAzure.Core.Interfaces;
 
@@ -5,6 +7,10 @@ namespace CloudTicketAzure.Middleware;
 
 public partial class IdempotencyMiddleware
 {
+    private static readonly TimeSpan LeaseDuration = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan WaitTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(100);
+
     private readonly RequestDelegate _next;
     private readonly ILogger<IdempotencyMiddleware> _logger;
 
@@ -48,13 +54,60 @@ public partial class IdempotencyMiddleware
             return;
         }
 
-        var cachedResponse = await idempotencyService.GetCachedResponseAsync(idempotencyKey);
+        var ct = context.RequestAborted;
+        var requestHash = await ComputeRequestHashAsync(context.Request, ct);
 
-        if (cachedResponse is not null)
+        var reservation = await idempotencyService.TryReserveAsync(
+            idempotencyKey,
+            requestHash,
+            LeaseDuration,
+            ct);
+
+        if (reservation.Status == IdempotencyReservationStatus.InProgress
+            && string.Equals(reservation.RequestHash, requestHash, StringComparison.Ordinal))
         {
-            context.Response.StatusCode = 200;
+            var deadline = DateTimeOffset.UtcNow + WaitTimeout;
+
+            while (reservation.Status == IdempotencyReservationStatus.InProgress
+                   && string.Equals(reservation.RequestHash, requestHash, StringComparison.Ordinal))
+            {
+                var remaining = deadline - DateTimeOffset.UtcNow;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    context.Response.StatusCode = 409;
+                    await context.Response.WriteAsJsonAsync(new
+                    {
+                        error = "A request with this Idempotency-Key is still in progress."
+                    }, ct);
+                    return;
+                }
+
+                var delay = remaining < PollInterval ? remaining : PollInterval;
+                await Task.Delay(delay, ct);
+
+                reservation = await idempotencyService.TryReserveAsync(
+                    idempotencyKey,
+                    requestHash,
+                    LeaseDuration,
+                    ct);
+            }
+        }
+
+        if (reservation.Status is IdempotencyReservationStatus.Completed or IdempotencyReservationStatus.InProgress)
+        {
+            if (!string.Equals(reservation.RequestHash, requestHash, StringComparison.Ordinal))
+            {
+                context.Response.StatusCode = 422;
+                await context.Response.WriteAsJsonAsync(new
+                {
+                    error = "This Idempotency-Key was already used with a different request."
+                }, ct);
+                return;
+            }
+
+            context.Response.StatusCode = reservation.StatusCode ?? 200;
             context.Response.ContentType = "application/json";
-            await context.Response.WriteAsync(cachedResponse);
+            await context.Response.WriteAsync(reservation.ResponseBody ?? string.Empty, ct);
             return;
         }
 
@@ -64,34 +117,93 @@ public partial class IdempotencyMiddleware
 
         try
         {
-            await _next(context);
+            try
+            {
+                await _next(context);
+            }
+            catch
+            {
+                try
+                {
+                    await idempotencyService.ReleaseAsync(idempotencyKey, CancellationToken.None);
+                }
+                catch (Exception releaseEx)
+                {
+                    _logger.LogWarning(
+                        releaseEx,
+                        "Failed to release idempotency reservation for key {IdempotencyKey} after unhandled exception.",
+                        idempotencyKey);
+                }
+
+                throw;
+            }
 
             memoryStream.Position = 0;
-            var responseBody = await new StreamReader(memoryStream).ReadToEndAsync();
+            using var reader = new StreamReader(memoryStream, leaveOpen: true);
+            var responseBody = await reader.ReadToEndAsync();
 
             if (context.Response.StatusCode >= 200 && context.Response.StatusCode < 300)
             {
                 try
                 {
-                    await idempotencyService.SaveResponseAsync(
-                        idempotencyKey, responseBody, context.Response.StatusCode);
+                    await idempotencyService.CompleteAsync(
+                        idempotencyKey,
+                        requestHash,
+                        responseBody,
+                        context.Response.StatusCode,
+                        CancellationToken.None);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException || !context.RequestAborted.IsCancellationRequested)
+                catch (Exception ex)
                 {
                     _logger.LogWarning(
                         ex,
-                        "Failed to cache idempotent response for key {IdempotencyKey}.",
+                        "Failed to complete idempotent response for key {IdempotencyKey}.",
+                        idempotencyKey);
+                }
+            }
+            else
+            {
+                try
+                {
+                    await idempotencyService.ReleaseAsync(idempotencyKey, CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "Failed to release idempotency reservation for key {IdempotencyKey}.",
                         idempotencyKey);
                 }
             }
 
             memoryStream.Position = 0;
-            await memoryStream.CopyToAsync(originalBodyStream);
+            await memoryStream.CopyToAsync(originalBodyStream, ct);
         }
         finally
         {
             context.Response.Body = originalBodyStream;
         }
+    }
+
+    private static async Task<string> ComputeRequestHashAsync(HttpRequest request, CancellationToken ct)
+    {
+        request.EnableBuffering();
+        request.Body.Position = 0;
+
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var prefix = Encoding.UTF8.GetBytes($"{request.Method}\n{request.Path.Value}\n");
+        hasher.AppendData(prefix);
+
+        var buffer = new byte[8192];
+        int bytesRead;
+        while ((bytesRead = await request.Body.ReadAsync(buffer, ct)) > 0)
+        {
+            hasher.AppendData(buffer, 0, bytesRead);
+        }
+
+        request.Body.Position = 0;
+
+        return Convert.ToHexStringLower(hasher.GetHashAndReset());
     }
 
     private static bool IsApplicable(HttpRequest request)

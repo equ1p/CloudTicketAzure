@@ -1,8 +1,8 @@
-﻿namespace CloudTicketAzure.Core.Interfaces
+﻿namespace CloudTicketAzure.Core.Interfaces;
+
+public interface IIdempotencyService
 {
-    public interface IIdempotencyService
-    {
-        Task<string?> GetCachedResponseAsync(string key);
-        Task SaveResponseAsync(string key, string responseJson, int statusCode);
-    }
+    Task<IdempotencyReservation> TryReserveAsync(string key, string requestHash, TimeSpan lease, CancellationToken ct);
+    Task CompleteAsync(string key, string requestHash, string responseBody, int statusCode, CancellationToken ct);
+    Task ReleaseAsync(string key, CancellationToken ct);
 }

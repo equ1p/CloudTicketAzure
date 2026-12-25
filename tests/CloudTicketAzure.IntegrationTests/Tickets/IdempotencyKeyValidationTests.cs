@@ -152,15 +152,30 @@ public sealed class IdempotencyKeyValidationTests
     {
         public int SaveAttempts { get; private set; }
 
-        public Task<string?> GetCachedResponseAsync(string key)
+        public Task<IdempotencyReservation> TryReserveAsync(
+            string key,
+            string requestHash,
+            TimeSpan lease,
+            CancellationToken ct)
         {
-            return Task.FromResult<string?>(null);
+            return Task.FromResult(
+                new IdempotencyReservation(IdempotencyReservationStatus.Reserved, requestHash));
         }
 
-        public Task SaveResponseAsync(string key, string responseJson, int statusCode)
+        public Task CompleteAsync(
+            string key,
+            string requestHash,
+            string responseBody,
+            int statusCode,
+            CancellationToken ct)
         {
             SaveAttempts++;
             throw new InvalidOperationException("Simulated Table Storage failure.");
+        }
+
+        public Task ReleaseAsync(string key, CancellationToken ct)
+        {
+            return Task.CompletedTask;
         }
     }
 }

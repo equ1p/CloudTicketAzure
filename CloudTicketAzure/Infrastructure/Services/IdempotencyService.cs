@@ -17,7 +17,11 @@ public class IdempotencyService : IIdempotencyService
     public IdempotencyService(TableServiceClient tableServiceClient)
     {
         _tableClient = tableServiceClient.GetTableClient(TableName);
-        _tableClient.CreateIfNotExists();
+    }
+
+    public async Task EnsureTableExistsAsync(CancellationToken ct)
+    {
+        await _tableClient.CreateIfNotExistsAsync(ct);
     }
 
     public async Task<IdempotencyReservation> TryReserveAsync(
@@ -26,6 +30,8 @@ public class IdempotencyService : IIdempotencyService
         TimeSpan lease,
         CancellationToken ct)
     {
+        var tableEnsured = false;
+
         for (var attempt = 0; attempt < MaxReserveAttempts; attempt++)
         {
             var now = DateTimeOffset.UtcNow;
@@ -35,6 +41,16 @@ public class IdempotencyService : IIdempotencyService
             {
                 await _tableClient.AddEntityAsync(entity, ct);
                 return new IdempotencyReservation(IdempotencyReservationStatus.Reserved, requestHash);
+            }
+            catch (RequestFailedException ex) when (
+                !tableEnsured
+                && ex.Status == 404
+                && string.Equals(ex.ErrorCode, "TableNotFound", StringComparison.Ordinal))
+            {
+                tableEnsured = true;
+                await EnsureTableExistsAsync(ct);
+                attempt--;
+                continue;
             }
             catch (RequestFailedException ex) when (ex.Status == 409)
             {

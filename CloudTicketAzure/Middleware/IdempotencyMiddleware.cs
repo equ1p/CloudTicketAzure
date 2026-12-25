@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using Azure;
 using CloudTicketAzure.Core.Interfaces;
 
 namespace CloudTicketAzure.Middleware;
@@ -23,7 +24,7 @@ public partial class IdempotencyMiddleware
     [GeneratedRegex(@"\A[A-Za-z0-9_-]{8,128}\z", RegexOptions.CultureInvariant)]
     private static partial Regex ValidIdempotencyKeyRegex();
 
-    public async Task InvokeAsync(HttpContext context, IIdempotencyService idempotencyService)
+    public async Task InvokeAsync(HttpContext context)
     {
         if (!IsApplicable(context.Request))
         {
@@ -54,14 +55,20 @@ public partial class IdempotencyMiddleware
             return;
         }
 
+        var idempotencyService = context.RequestServices.GetRequiredService<IIdempotencyService>();
         var ct = context.RequestAborted;
         var requestHash = await ComputeRequestHashAsync(context.Request, ct);
 
-        var reservation = await idempotencyService.TryReserveAsync(
+        var reservation = await TryReserveOrWriteUnavailableAsync(
+            context,
+            idempotencyService,
             idempotencyKey,
             requestHash,
-            LeaseDuration,
             ct);
+        if (reservation is null)
+        {
+            return;
+        }
 
         if (reservation.Status == IdempotencyReservationStatus.InProgress
             && string.Equals(reservation.RequestHash, requestHash, StringComparison.Ordinal))
@@ -85,11 +92,16 @@ public partial class IdempotencyMiddleware
                 var delay = remaining < PollInterval ? remaining : PollInterval;
                 await Task.Delay(delay, ct);
 
-                reservation = await idempotencyService.TryReserveAsync(
+                reservation = await TryReserveOrWriteUnavailableAsync(
+                    context,
+                    idempotencyService,
                     idempotencyKey,
                     requestHash,
-                    LeaseDuration,
                     ct);
+                if (reservation is null)
+                {
+                    return;
+                }
             }
         }
 
@@ -183,6 +195,52 @@ public partial class IdempotencyMiddleware
         {
             context.Response.Body = originalBodyStream;
         }
+    }
+
+    private async Task<IdempotencyReservation?> TryReserveOrWriteUnavailableAsync(
+        HttpContext context,
+        IIdempotencyService idempotencyService,
+        string idempotencyKey,
+        string requestHash,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await idempotencyService.TryReserveAsync(
+                idempotencyKey,
+                requestHash,
+                LeaseDuration,
+                ct);
+        }
+        catch (Exception ex) when (IsStorageFailure(ex, context.RequestAborted))
+        {
+            _logger.LogWarning(
+                ex,
+                "Idempotency store unavailable for key {IdempotencyKey}.",
+                idempotencyKey);
+
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            context.Response.Headers.RetryAfter = "5";
+            await context.Response.WriteAsJsonAsync(new
+            {
+                error = "Purchases are temporarily unavailable. Please retry later."
+            }, ct);
+            return null;
+        }
+    }
+
+    private static bool IsStorageFailure(Exception ex, CancellationToken requestAborted)
+    {
+        if (requestAborted.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        return ex is RequestFailedException
+            or HttpRequestException
+            or TimeoutException
+            or AggregateException
+            or OperationCanceledException;
     }
 
     private static async Task<string> ComputeRequestHashAsync(HttpRequest request, CancellationToken ct)

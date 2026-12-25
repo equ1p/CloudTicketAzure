@@ -3,10 +3,13 @@ using Azure.Messaging.ServiceBus;
 using CloudTicketAzure.Core.Interfaces;
 using CloudTicketAzure.Features.Tickets;
 using CloudTicketAzure.Infrastructure.Data;
+using CloudTicketAzure.Infrastructure.Health;
 using CloudTicketAzure.Infrastructure.Services;
 using CloudTicketAzure.Middleware;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -40,10 +43,19 @@ builder.Services.AddDbContext<ApplicationDbContext>(options =>
 
 // Azure Table Storage
 builder.Services.AddSingleton(sp =>
-    new TableServiceClient(
-        builder.Configuration.GetConnectionString("AzureTableStorage")));
+{
+    var options = new TableClientOptions();
+    options.Retry.MaxRetries = 2;
+    options.Retry.Delay = TimeSpan.FromMilliseconds(200);
+    options.Retry.NetworkTimeout = TimeSpan.FromSeconds(5);
 
-builder.Services.AddSingleton<IIdempotencyService, IdempotencyService>();
+    return new TableServiceClient(
+        builder.Configuration.GetConnectionString("AzureTableStorage"),
+        options);
+});
+
+builder.Services.AddSingleton<IdempotencyService>();
+builder.Services.AddSingleton<IIdempotencyService>(sp => sp.GetRequiredService<IdempotencyService>());
 
 // Azure Service Bus
 builder.Services.AddSingleton(sp =>
@@ -57,6 +69,14 @@ builder.Services.AddScoped<TicketService>();
 
 // Background Services
 builder.Services.AddHostedService<OutboxProcessor>();
+builder.Services.AddHostedService<IdempotencyTableInitializer>();
+
+// Health Checks
+var healthCheckTimeout = TimeSpan.FromSeconds(3);
+builder.Services.AddHealthChecks()
+    .AddCheck<SqlHealthCheck>("sql", failureStatus: HealthStatus.Unhealthy, tags: null, timeout: healthCheckTimeout)
+    .AddCheck<TableStorageHealthCheck>("tableStorage", failureStatus: HealthStatus.Degraded, tags: null, timeout: healthCheckTimeout)
+    .AddCheck<ServiceBusHealthCheck>("serviceBus", failureStatus: HealthStatus.Degraded, tags: null, timeout: healthCheckTimeout);
 
 // CORS
 builder.Services.AddCors(options =>
@@ -83,6 +103,16 @@ app.UseCors("AllowFrontend");
 app.UseAuthorization();
 app.UseMiddleware<IdempotencyMiddleware>();
 app.MapControllers();
+app.MapHealthChecks("/health", new HealthCheckOptions
+{
+    ResultStatusCodes =
+    {
+        [HealthStatus.Healthy] = StatusCodes.Status200OK,
+        [HealthStatus.Degraded] = StatusCodes.Status200OK,
+        [HealthStatus.Unhealthy] = StatusCodes.Status503ServiceUnavailable
+    },
+    ResponseWriter = HealthCheckResponseWriter.WriteResponseAsync
+});
 app.MapFallback("/api/{**rest}", () => Results.NotFound(new { error = "Not found." }));
 app.MapFallbackToFile("{*path:regex(^(?!api($|/)).*$)}", "index.html");
 

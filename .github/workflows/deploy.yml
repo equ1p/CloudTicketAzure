@@ -1,0 +1,132 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_infra:
+        description: 'Deploy or update Azure infrastructure with Bicep'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build and Deploy to Azure
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy infrastructure (Bicep)
+        id: infra
+        if: inputs.deploy_infra
+        env:
+          RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          SQL_ADMIN_GROUP_NAME: ${{ vars.SQL_ADMIN_GROUP_NAME }}
+          SQL_ADMIN_GROUP_OBJECT_ID: ${{ vars.SQL_ADMIN_GROUP_OBJECT_ID }}
+          SQL_SKU_NAME: ${{ vars.SQL_SKU_NAME || 'S0' }}
+          ALERT_EMAIL: ${{ vars.ALERT_EMAIL || '' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RESOURCE_GROUP" ] || [ -z "$SQL_ADMIN_GROUP_NAME" ] || [ -z "$SQL_ADMIN_GROUP_OBJECT_ID" ]; then
+            echo "::error::AZURE_RESOURCE_GROUP, SQL_ADMIN_GROUP_NAME, and SQL_ADMIN_GROUP_OBJECT_ID repository variables are required when deploy_infra is true."
+            exit 1
+          fi
+
+          outputs=$(az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --template-file infra/main.bicep \
+            --parameters \
+              sqlAdminGroupName="$SQL_ADMIN_GROUP_NAME" \
+              sqlAdminGroupObjectId="$SQL_ADMIN_GROUP_OBJECT_ID" \
+              sqlSkuName="$SQL_SKU_NAME" \
+              alertEmail="$ALERT_EMAIL" \
+            --query "properties.outputs" \
+            -o json)
+
+          web_app_name=$(echo "$outputs" | jq -r '.webAppName.value')
+          func_app_name=$(echo "$outputs" | jq -r '.functionAppName.value')
+
+          echo "webAppName=$web_app_name" >> "$GITHUB_OUTPUT"
+          echo "functionAppName=$func_app_name" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve target app names
+        id: targets
+        env:
+          DEPLOYED_WEB_APP: ${{ steps.infra.outputs.webAppName }}
+          DEPLOYED_FUNC_APP: ${{ steps.infra.outputs.functionAppName }}
+          VAR_WEB_APP: ${{ vars.WEB_APP_NAME }}
+          VAR_FUNC_APP: ${{ vars.FUNC_APP_NAME }}
+        run: |
+          set -euo pipefail
+          web_app="${DEPLOYED_WEB_APP:-$VAR_WEB_APP}"
+          func_app="${DEPLOYED_FUNC_APP:-$VAR_FUNC_APP}"
+
+          if [ -z "$web_app" ] || [ -z "$func_app" ]; then
+            echo "::error::Target app names could not be resolved. Run with deploy_infra=true or set WEB_APP_NAME and FUNC_APP_NAME repository variables."
+            exit 1
+          fi
+
+          echo "web_app_name=$web_app" >> "$GITHUB_OUTPUT"
+          echo "func_app_name=$func_app" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: cloudticket-frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: cloudticket-frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Copy built frontend to API wwwroot
+        run: |
+          set -euo pipefail
+          rm -rf CloudTicketAzure/wwwroot/*
+          mkdir -p CloudTicketAzure/wwwroot
+          cp -R cloudticket-frontend/dist/* CloudTicketAzure/wwwroot/
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Restore solution
+        run: dotnet restore CloudTicketAzure.slnx
+
+      - name: Publish API
+        run: dotnet publish CloudTicketAzure/CloudTicketAzure.csproj -c Release --no-restore -o ./publish/api
+
+      - name: Publish Functions
+        run: dotnet publish CloudTicketAzure.Functions/CloudTicketAzure.Functions.csproj -c Release --no-restore -o ./publish/functions
+
+      - name: Deploy Web App (API)
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ steps.targets.outputs.web_app_name }}
+          package: ./publish/api
+
+      - name: Deploy Function App
+        uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ steps.targets.outputs.func_app_name }}
+          package: ./publish/functions

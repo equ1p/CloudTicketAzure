@@ -1,7 +1,7 @@
-using Azure.Data.Tables;
-using Azure.Messaging.ServiceBus;
+using Azure.Monitor.OpenTelemetry.AspNetCore;
 using CloudTicketAzure.Core.Interfaces;
 using CloudTicketAzure.Features.Tickets;
+using CloudTicketAzure.Infrastructure;
 using CloudTicketAzure.Infrastructure.Data;
 using CloudTicketAzure.Infrastructure.Health;
 using CloudTicketAzure.Infrastructure.Security;
@@ -55,6 +55,15 @@ builder.Services.AddControllers()
     });
 builder.Services.AddOpenApi();
 
+var appInsightsConnectionString = builder.Configuration["APPLICATIONINSIGHTS_CONNECTION_STRING"];
+if (!string.IsNullOrWhiteSpace(appInsightsConnectionString))
+{
+    builder.Services.AddOpenTelemetry().UseAzureMonitor(options =>
+    {
+        options.ConnectionString = appInsightsConnectionString;
+    });
+}
+
 // Database
 builder.Services.AddDbContext<ApplicationDbContext>(options =>
     options.UseSqlServer(
@@ -64,27 +73,11 @@ builder.Services.AddDbContext<ApplicationDbContext>(options =>
             maxRetryDelay: TimeSpan.FromSeconds(5),
             errorNumbersToAdd: null)));
 
-// Azure Table Storage
-builder.Services.AddSingleton(sp =>
-{
-    var options = new TableClientOptions();
-    options.Retry.MaxRetries = 2;
-    options.Retry.Delay = TimeSpan.FromMilliseconds(200);
-    options.Retry.NetworkTimeout = TimeSpan.FromSeconds(5);
-
-    return new TableServiceClient(
-        builder.Configuration.GetConnectionString("AzureTableStorage"),
-        options);
-});
+// Azure Clients (Table Storage, Service Bus, Managed Identity)
+builder.Services.AddCloudTicketAzureClients(builder.Configuration);
 
 builder.Services.AddSingleton<IdempotencyService>();
 builder.Services.AddSingleton<IIdempotencyService>(sp => sp.GetRequiredService<IdempotencyService>());
-
-// Azure Service Bus
-builder.Services.AddSingleton(sp =>
-    new ServiceBusClient(
-        builder.Configuration.GetConnectionString("AzureServiceBus")));
-
 builder.Services.AddSingleton<IServiceBusPublisher, ServiceBusPublisher>();
 
 // Application Services
@@ -113,6 +106,23 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+
+if (app.Configuration.GetValue<bool>("Database:MigrateOnStartup"))
+{
+    app.Logger.LogInformation("Applying database migrations on startup.");
+    try
+    {
+        await using var scope = app.Services.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        await db.Database.MigrateAsync();
+        app.Logger.LogInformation("Database migrations applied successfully.");
+    }
+    catch (Exception ex)
+    {
+        app.Logger.LogCritical(ex, "Database migration on startup failed.");
+        throw;
+    }
+}
 
 app.UseForwardedHeaders();
 
@@ -148,6 +158,6 @@ app.MapHealthChecks("/health", new HealthCheckOptions
 app.MapFallback("/api/{**rest}", () => Results.NotFound(new { error = "Not found." }));
 app.MapFallbackToFile("{*path:regex(^(?!api($|/)).*$)}", "index.html");
 
-app.Run();
+await app.RunAsync();
 
 public partial class Program;

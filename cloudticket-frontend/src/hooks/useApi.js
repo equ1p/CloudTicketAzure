@@ -2,34 +2,59 @@ import { useState, useEffect, useCallback } from 'react';
 import apiClient from '../api/apiClient';
 
 export function useApi(url, options = {}) {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-
   const { immediate = true } = options;
 
-  const fetchData = useCallback(async () => {
-    if (!url) return;
+  const [state, setState] = useState({
+    key: null,
+    data: null,
+    error: null,
+  });
+  const [manualUrl, setManualUrl] = useState(null);
+  const [refetchIndex, setRefetchIndex] = useState(0);
 
-    setLoading(true);
-    setError(null);
-
-    try {
-      const response = await apiClient.get(url);
-      setData(response.data);
-    } catch (err) {
-      const message = err.response?.data?.error || err.message;
-      setError(message);
-    } finally {
-      setLoading(false);
-    }
-  }, [url]);
+  const effectiveUrl = immediate ? url : manualUrl;
+  const activeKey = effectiveUrl ? `${effectiveUrl}\0${refetchIndex}` : null;
 
   useEffect(() => {
-    if (immediate) {
-      fetchData();
-    }
-  }, [fetchData, immediate]);
+    if (!activeKey || !effectiveUrl) return;
 
-  return { data, loading, error, refetch: fetchData };
+    const controller = new AbortController();
+
+    (async () => {
+      try {
+        const response = await apiClient.get(effectiveUrl, {
+          signal: controller.signal,
+        });
+        if (!controller.signal.aborted) {
+          setState({ key: activeKey, data: response.data, error: null });
+        }
+      } catch (err) {
+        if (!controller.signal.aborted && err.name !== 'CanceledError') {
+          const message = err.response?.data?.error || err.message;
+          setState((prev) => ({
+            key: activeKey,
+            data: prev.data,
+            error: message,
+          }));
+        }
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeKey, effectiveUrl]);
+
+  const refetch = useCallback(() => {
+    if (!url) return;
+    if (!immediate) {
+      setManualUrl(url);
+    }
+    setRefetchIndex((prev) => prev + 1);
+  }, [url, immediate]);
+
+  const loading = activeKey !== null && state.key !== activeKey;
+  const error = state.key === activeKey ? state.error : null;
+
+  return { data: state.data, loading, error, refetch };
 }

@@ -1,6 +1,6 @@
 import { Container, Table, Card } from 'react-bootstrap';
 import { BsReceipt } from 'react-icons/bs';
-import { useUser } from '../context/UserContext';
+import { useUser } from '../context/useUser';
 import { useApi } from '../hooks/useApi';
 import OrderRow from '../components/orders/OrderRow';
 import LoadingSpinner from '../components/common/LoadingSpinner';

@@ -1,7 +1,7 @@
-import { Navbar, Nav, Container, Dropdown, Badge } from 'react-bootstrap';
+import { Navbar, Nav, Container, Dropdown } from 'react-bootstrap';
 import { Link, NavLink } from 'react-router-dom';
 import { BsTicketPerforated, BsPersonCircle} from 'react-icons/bs';
-import { useUser } from '../../context/UserContext.jsx';
+import { useUser } from '../../context/useUser';
 
 export default function Header() {
   const { users, currentUser, setCurrentUser } = useUser();

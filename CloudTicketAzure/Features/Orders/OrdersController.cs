@@ -22,6 +22,7 @@ public class OrdersController : ControllerBase
             return BadRequest(new { error = "The userId query parameter is required." });
 
         var orders = await _context.Orders
+            .AsNoTracking()
             .Where(o => o.UserId == userId.Value)
             .Include(o => o.Ticket)
             .OrderByDescending(o => o.PurchaseDate)

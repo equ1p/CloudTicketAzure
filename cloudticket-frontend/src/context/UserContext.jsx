@@ -1,7 +1,6 @@
-import { createContext, useContext, useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import apiClient from '../api/apiClient';
-
-const UserContext = createContext(null);
+import { UserContext } from './userContextValue';
 
 export function UserProvider({ children }) {
   const [users, setUsers] = useState([]);
@@ -39,12 +38,4 @@ export function UserProvider({ children }) {
       {children}
     </UserContext.Provider>
   );
-}
-
-export function useUser() {
-  const context = useContext(UserContext);
-  if (!context) {
-    throw new Error('useUser must be used within a UserProvider');
-  }
-  return context;
 }

@@ -2,13 +2,13 @@ import { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Container, Row, Col, Card, Button, Badge, Modal } from 'react-bootstrap';
 import {
-  BsTicketPerforated, BsCashCoin, BsShieldCheck,
+  BsTicketPerforated, BsShieldCheck,
   BsCartPlus, BsArrowLeft, BsCheckCircle
 } from 'react-icons/bs';
 import { toast } from 'react-toastify';
 import { v4 as uuidv4 } from 'uuid';
 import { useApi } from '../hooks/useApi';
-import { useUser } from '../context/UserContext';
+import { useUser } from '../context/useUser';
 import apiClient from '../api/apiClient';
 import LoadingSpinner from '../components/common/LoadingSpinner';
 import ErrorAlert from '../components/common/ErrorAlert';

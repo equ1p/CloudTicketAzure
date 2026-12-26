@@ -19,6 +19,7 @@ public class UsersController : ControllerBase
     public async Task<IActionResult> GetAll()
     {
         var users = await _context.Users
+            .AsNoTracking()
             .Select(u => new { u.Id, u.Email, u.Name })
             .ToListAsync();
 
